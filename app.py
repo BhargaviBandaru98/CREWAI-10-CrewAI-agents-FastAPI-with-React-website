@@ -89,6 +89,7 @@ MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "5"))
 MAX_CONCURRENT_RUNS = int(os.getenv("MAX_CONCURRENT_RUNS", "2"))
 SCRAPE_MAX_CHARS = int(os.getenv("SCRAPE_MAX_CHARS", "8000"))
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "3"))
+SEARCH_FALLBACK_BACKENDS = os.getenv("SEARCH_FALLBACK_BACKENDS", "yahoo, brave, mojeek, duckduckgo")  # used when "auto" gives no real links
 SCRAPE_MAX_BYTES = int(float(os.getenv("SCRAPE_MAX_MB", "2")) * 1024 * 1024)  # largest page body we download
 
 # Public-site protection. Every limit can be changed with an environment variable; 0 turns it off.
@@ -454,15 +455,26 @@ def verified_only(urls_or_sources: list, key: str | None = None) -> list:
 def duckduckgo_search(query: str) -> str:
     """Search the web with DuckDuckGo (free, no API key). Input: a search query.
     Returns the top results with title, URL and snippet."""
-    try:
-        from ddgs import DDGS
+    from ddgs import DDGS
 
-        results = DDGS().text(query, max_results=6)
-    except Exception as exc:  # noqa: BLE001
-        return (f"Search failed ({type(exc).__name__}: {str(exc)[:150]}). "
-                "Continue with your own knowledge, say that live search was unavailable, "
-                "and do NOT invent URLs or statistics.")
+    results: list[dict] = []
+    last_error: Exception | None = None
+    # "auto" picks engines at random; some return relative redirect links ("/go/v1/...") instead of
+    # real URLs, which are useless as sources. Keep only real http(s) links and fall back to other engines.
+    for backend in ("auto", SEARCH_FALLBACK_BACKENDS):
+        try:
+            found = DDGS().text(query, max_results=6, backend=backend) or []
+        except Exception as exc:  # noqa: BLE001  (ddgs raises when an engine finds nothing)
+            last_error = exc
+            continue
+        results = [r for r in found if str(r.get("href", "")).startswith(("http://", "https://"))]
+        if results:
+            break
     if not results:
+        if last_error is not None and "no results" not in str(last_error).lower():
+            logger.info("search failed: %s: %s", type(last_error).__name__, str(last_error)[:200])
+            return ("Search is unavailable right now. Continue with your own knowledge, say that live search "
+                    "was unavailable, and do NOT invent URLs or statistics.")
         return "No results found. Try a shorter or different query."
     for r in results:
         _record(_seen_urls, r.get("href", ""))

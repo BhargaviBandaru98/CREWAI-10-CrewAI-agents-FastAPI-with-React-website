@@ -227,6 +227,7 @@ npm run build      # writes frontend/dist, which FastAPI serves
 | `RUNS_PER_DAY_PER_IP` | `30` | runs per visitor per day |
 | `MAX_LLM_CALLS_PER_RUN` | `100` | Gemini requests (retries included) one run may make |
 | `CLIENT_IP_HEADER` | (empty) | header with the real client IP if your proxy is not Render (default: first `X-Forwarded-For` entry) |
+| `SEARCH_FALLBACK_BACKENDS` | `yahoo, brave, mojeek, duckduckgo` | search engines tried when the default search returns no real links |
 | `SCRAPE_MAX_MB` | `2` | largest web page the scraper downloads |
 | `MAX_UPLOAD_MB` | `5` | largest uploaded file |
 | `OUTPUT_RETENTION_HOURS` | `6` | run folders (uploads, resumes, outputs) older than this are deleted |

@@ -200,3 +200,40 @@ def test_website_and_404s(client, appmod):
 def test_no_cors_by_default(client):
     r = client.get("/health", headers={"Origin": "https://evil.example"})
     assert "access-control-allow-origin" not in {k.lower() for k in r.headers}
+
+
+# ---- Web search: only real links are used as sources ----------------------------------------------
+
+def test_search_drops_relative_links_and_falls_back(appmod, monkeypatch):
+    import ddgs
+
+    calls = []
+
+    class FakeDDGS:
+        def text(self, query, max_results=6, backend="auto"):
+            calls.append(backend)
+            if backend == "auto":
+                return [{"title": "A", "href": "/go/v1/abc", "body": "x"}]
+            return [{"title": "B", "href": "https://example.org/b", "body": "y"}]
+
+    monkeypatch.setattr(ddgs, "DDGS", FakeDDGS)
+    tok = appmod._seen_urls.set(set())
+    try:
+        out = appmod.duckduckgo_search.run(query="test")
+        assert "/go/v1" not in out and "https://example.org/b" in out
+        assert appmod.seen_urls() == {"example.org/b"}
+    finally:
+        appmod._seen_urls.reset(tok)
+    assert calls == ["auto", appmod.SEARCH_FALLBACK_BACKENDS]
+
+
+def test_search_no_results_message(appmod, monkeypatch):
+    import ddgs
+    from ddgs.exceptions import DDGSException
+
+    class EmptyDDGS:
+        def text(self, *a, **k):
+            raise DDGSException("No results found.")
+
+    monkeypatch.setattr(ddgs, "DDGS", EmptyDDGS)
+    assert appmod.duckduckgo_search.run(query="zzz").startswith("No results found")
