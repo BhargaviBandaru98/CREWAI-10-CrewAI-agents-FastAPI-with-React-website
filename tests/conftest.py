@@ -14,6 +14,13 @@ os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
 os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# CrewAI keeps a small SQLite history in the user's app-data folder. Give the tests their own
+# temporary folder, so they never touch the real one (or fail when that disk is full).
+import appdirs  # noqa: E402
+
+_crewai_data = tempfile.mkdtemp(prefix="crewai-test-data-")
+appdirs.user_data_dir = lambda *args, **kwargs: _crewai_data
+
 import app as app_module  # noqa: E402
 
 
