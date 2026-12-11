@@ -156,7 +156,7 @@ The pandas tool works on any sales CSV. It detects the revenue column (or comput
   "product_description": "An AI tool that automates invoice processing for small businesses",
   "ideal_customer_profile": "Businesses with 10-200 staff handling 100+ invoices a month" }
 ```
-**Result:** `company_profile`, `website_read`, `score`, `tier`, `score_reasoning`, `action`, and `outreach_email` (for hot leads). `leads.csv` and `nurture_list.csv` grow with every lead.
+**Result:** `company_profile`, `website_read`, `score`, `tier`, `score_reasoning`, `action`, and `outreach_email` (for hot leads). `files` holds this lead's `leads.csv` row (plus `nurture_list.csv` for warm leads). Each run writes only its own files, so one visitor never sees another visitor's leads; keep the returned CSV rows if you want a running list.
 
 ### 10 Approval Report Flow: `POST /agent10` (human feedback)
 **Problem:** Auto-generated reports are risky to publish unchecked.
@@ -206,9 +206,9 @@ npm run build      # writes frontend/dist, which FastAPI serves
 ## How it works
 
 - **LLM:** Gemini through CrewAI's native provider. A small `ResilientGemini` subclass retries "high demand" (503) errors and per-minute limits (429). If a model's free **daily** quota runs out, it switches to the next model, because each model has its own free quota.
-- **Tools:** `DuckDuckGoSearch` (a custom `@tool`, no API key), `ScrapeWebsiteTool` (capped at 8,000 characters per page to save tokens), `FileReadTool`, `FileWriterTool`, and a custom pandas `SalesDataTool`.
+- **Tools:** `DuckDuckGoSearch` (a custom `@tool`, no API key), `ScrapeWebsiteTool` (downloads at most 2 MB through crewai-tools' SSRF-safe fetch, so private/internal addresses are refused, and keeps 8,000 characters per page to save tokens), `FileReadTool` (limited to the run's own folder), `FileWriterTool`, and a custom pandas `SalesDataTool`.
 - **Accuracy guards:** structured output with Pydantic on every important step. Numbers are computed by pandas, not by the LLM. Sources are filtered to URLs a tool really returned. Router labels are validated.
-- **Quota protection:** at most 2 agent runs at a time (`MAX_CONCURRENT_RUNS`).
+- **Quota protection:** at most 2 agent runs at a time (`MAX_CONCURRENT_RUNS`), a short waiting queue, per-visitor limits, and a cap on Gemini requests per run. See [Public site protection](#public-site-protection).
 
 ## Configuration (environment variables)
 
@@ -217,11 +217,41 @@ npm run build      # writes frontend/dist, which FastAPI serves
 | `GEMINI_API_KEY` | (required) | free key from AI Studio |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | main model |
 | `GEMINI_FALLBACK_MODELS` | `gemini-3.5-flash,gemini-3.8-flash,...` | tried in order when busy or out of quota |
-| `CORS_ORIGINS` | `*` | allowed origins for a web UI |
+| `CORS_ORIGINS` | (empty) | only needed if the website is hosted on another domain (comma-separated origins) |
 | `CREW_VERBOSE` | `false` | print agent reasoning in the logs |
 | `MAX_CONCURRENT_RUNS` | `2` | parallel agent runs |
+| `MAX_QUEUED_RUNS` | `4` | runs that may wait for a free slot; more get "busy" (503) at once |
+| `QUEUE_WAIT_SECONDS` | `60` | how long a queued run waits before "busy" |
+| `MAX_ACTIVE_RUNS_PER_IP` | `1` | runs one visitor can have going at the same time |
+| `RUNS_PER_HOUR_PER_IP` | `10` | runs per visitor per hour |
+| `RUNS_PER_DAY_PER_IP` | `30` | runs per visitor per day |
+| `MAX_LLM_CALLS_PER_RUN` | `100` | Gemini requests (retries included) one run may make |
+| `CLIENT_IP_HEADER` | (empty) | header with the real client IP if your proxy is not Render (default: first `X-Forwarded-For` entry) |
+| `SCRAPE_MAX_MB` | `2` | largest web page the scraper downloads |
+| `MAX_UPLOAD_MB` | `5` | largest uploaded file |
+| `OUTPUT_RETENTION_HOURS` | `6` | run folders (uploads, resumes, outputs) older than this are deleted |
 | `MAX_REVISIONS` | `3` | revision limit for `/agent10` |
 | `OUTPUT_DIR` | `outputs` | where files are saved |
+
+Set any limit to `0` to turn it off.
+
+## Public site protection
+
+The site has no login, so these limits stop one visitor (or a bot) from using up the shared Gemini quota or blocking the server:
+
+- **Per visitor (IP):** 1 run at a time, 10 runs per hour, 30 per day. Over the limit the API returns **429** with a `Retry-After` header and a message saying when to try again. Invalid requests and requests refused as "busy" do not count. Approving an `/agent10` report does not count either.
+- **Busy server:** 2 runs at a time plus a short queue of 4. When that is full the API answers **503** at once, so `/health` and the website keep responding.
+- **Per run:** at most 100 Gemini requests including retries (the 10 agents normally need 2 to 35). A run that goes over stops with **502**.
+- **Errors:** users see a short message with a reference code (`ref abc12345`); the details are only in the server log. Input problems (an article that is too short, a page that cannot be read, a scanned PDF) return **422** with the reason.
+- **Data:** each run's files stay in its own folder, agents can only read that folder, and folders older than 6 hours are deleted.
+
+After deploying, open `/health` from two different networks (for example Wi-Fi and mobile data). `your_ip_as_seen_by_rate_limiter` should show two different addresses. If it shows the same address, set `CLIENT_IP_HEADER` to the header your proxy uses.
+
+Limits to know about:
+- The counters are kept in memory, so they reset when the service restarts and are not shared between instances. That is fine for one Render instance.
+- Visitors behind one shared IP (an office or a college network) share one set of limits.
+- The website's Stop button stops waiting for the answer, but the run itself finishes on the server and counts toward the limits.
+- For a private deployment, add a login or an access key in front of the agent routes.
 
 ## Deploy on Render
 
@@ -236,7 +266,7 @@ Render is used instead of Vercel or Netlify because one agent run can take 10 se
 
 Then open `https://<your-service>.onrender.com` for the website.
 
-**Free plan notes:** the service sleeps after about 15 minutes idle, so the first request takes longer. Files in `outputs/` are temporary, which is why every response also returns the file content. A paused `/agent10` review is lost if the service restarts. Measured memory use is about 445 MB of the 512 MB limit.
+**Free plan notes:** the service sleeps after about 15 minutes idle, so the first request takes longer. Files in `outputs/` are temporary (and deleted after `OUTPUT_RETENTION_HOURS`), which is why every response also returns the file content. A paused `/agent10` review is lost if the service restarts. Measured memory use is about 445 MB of the 512 MB limit.
 
 ## Free-tier limits
 
@@ -257,6 +287,8 @@ app.py            all 10 agents + FastAPI routes (+ serves the website from fron
 frontend/         React website (src/ = source, dist/ = built site served by FastAPI)
 requirements.txt  pinned dependencies
 render.yaml       Render deployment settings
+tests/            automated tests (no Gemini key or internet needed): pip install -r requirements-dev.txt && pytest
+requirements-dev.txt  test-only dependencies
 .python-version   Python 3.13
 .env.example      template for your .env (the real .env is git-ignored)
 samples/          sample inputs: transcript.txt, sales.csv, article.txt, resumes, job description

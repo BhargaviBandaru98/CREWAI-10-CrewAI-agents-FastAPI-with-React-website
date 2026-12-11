@@ -14,5 +14,11 @@ services:
         sync: false          # you paste the key in the Render dashboard; it is never stored in git
       - key: MALLOC_ARENA_MAX
         value: "2"           # keeps memory under the free plan's 512 MB
-      - key: CORS_ORIGINS
-        value: "*"
+      # Abuse protection (see README "Public site protection"). Change the values here or in the dashboard.
+      - key: RUNS_PER_HOUR_PER_IP
+        value: "10"
+      - key: RUNS_PER_DAY_PER_IP
+        value: "30"
+      - key: MAX_LLM_CALLS_PER_RUN
+        value: "100"
+      # CORS_ORIGINS is not needed: the website is served by this same service.

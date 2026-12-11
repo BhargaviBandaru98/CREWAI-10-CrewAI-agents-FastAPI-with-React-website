@@ -37,6 +37,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -52,8 +53,10 @@ from crewai.flow.human_feedback import human_feedback
 from crewai.flow.persistence import SQLiteFlowPersistence
 from crewai.llms.providers.gemini.completion import GeminiCompletion
 from crewai.tools import BaseTool, tool
+from bs4 import BeautifulSoup
 from crewai_tools import FileReadTool, FileWriterTool, ScrapeWebsiteTool
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from crewai_tools.security.safe_requests import safe_get_bounded
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -86,9 +89,121 @@ MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "5"))
 MAX_CONCURRENT_RUNS = int(os.getenv("MAX_CONCURRENT_RUNS", "2"))
 SCRAPE_MAX_CHARS = int(os.getenv("SCRAPE_MAX_CHARS", "8000"))
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "3"))
+SCRAPE_MAX_BYTES = int(float(os.getenv("SCRAPE_MAX_MB", "2")) * 1024 * 1024)  # largest page body we download
+
+# Public-site protection. Every limit can be changed with an environment variable; 0 turns it off.
+MAX_QUEUED_RUNS = int(os.getenv("MAX_QUEUED_RUNS", "4"))            # requests allowed to wait for a free slot
+QUEUE_WAIT_SECONDS = float(os.getenv("QUEUE_WAIT_SECONDS", "60"))  # how long one may wait before "busy"
+MAX_LLM_CALLS_PER_RUN = int(os.getenv("MAX_LLM_CALLS_PER_RUN", "100"))  # Gemini requests (incl. retries) per run
+MAX_ACTIVE_RUNS_PER_IP = int(os.getenv("MAX_ACTIVE_RUNS_PER_IP", "1"))
+RUNS_PER_HOUR_PER_IP = int(os.getenv("RUNS_PER_HOUR_PER_IP", "10"))
+RUNS_PER_DAY_PER_IP = int(os.getenv("RUNS_PER_DAY_PER_IP", "30"))
+CLIENT_IP_HEADER = os.getenv("CLIENT_IP_HEADER", "").strip()       # e.g. a proxy's real-client-IP header
+OUTPUT_RETENTION_HOURS = float(os.getenv("OUTPUT_RETENTION_HOURS", "6"))  # run folders older than this are deleted
 
 _run_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)  # protects the free-tier quota
+_queue_lock = threading.Lock()
+_queued = {"count": 0}
 _csv_lock = threading.Lock()
+
+
+class UserInputError(ValueError):
+    """A problem with the user's input that is safe to show them as-is (returned as HTTP 422)."""
+
+
+class AllModelsBusy(RuntimeError):
+    """Raised when every Gemini model in the fallback chain is busy, rate limited or out of quota."""
+
+
+class RunBudgetExceeded(RuntimeError):
+    """Raised when one run tries to make more Gemini requests than MAX_LLM_CALLS_PER_RUN."""
+
+
+# Per-run Gemini request counter. It holds a mutable dict so that calls made in CrewAI's worker
+# threads (which copy the context) still add to the same counter.
+_run_budget: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("run_budget", default=None)
+
+
+def _count_llm_request() -> None:
+    budget = _run_budget.get()
+    if budget is None:
+        return
+    with _llm_lock:
+        budget["calls"] += 1
+        over = MAX_LLM_CALLS_PER_RUN > 0 and budget["calls"] > MAX_LLM_CALLS_PER_RUN
+    if over:
+        raise RunBudgetExceeded(f"This run used its limit of {MAX_LLM_CALLS_PER_RUN} AI requests")
+
+
+# -----------------------------------------------------------------------------
+# Per-IP limits (process-local, like the run slots: fine for one Render instance)
+# -----------------------------------------------------------------------------
+
+
+def client_ip(request: Any) -> str:
+    """The caller's IP. Behind Render's proxy the first X-Forwarded-For entry is the client;
+    set CLIENT_IP_HEADER if your proxy uses another header."""
+    if request is None:
+        return "unknown"
+    headers = request.headers
+    if CLIENT_IP_HEADER:
+        value = headers.get(CLIENT_IP_HEADER, "").split(",")[0].strip()
+        if value:
+            return value
+    forwarded = headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+class _SlidingWindowLimiter:
+    """Counts hits per key in sliding windows. Thread-safe, in memory."""
+
+    MAX_KEYS = 20000
+
+    def __init__(self) -> None:
+        self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def hit(self, key: str, rules: list[tuple[int, float]]) -> Optional[float]:
+        """Records a hit if every (limit, window_seconds) rule allows it. Otherwise records nothing and
+        returns the seconds to wait. Rules with limit <= 0 are ignored."""
+        now = time.time()
+        longest = max((w for n, w in rules if n > 0), default=0)
+        with self._lock:
+            recent = [t for t in self._hits.get(key, []) if now - t < longest]
+            for limit, window in rules:
+                if limit <= 0:
+                    continue
+                in_window = [t for t in recent if now - t < window]
+                if len(in_window) >= limit:
+                    self._hits[key] = recent
+                    return max(in_window[-limit] + window - now, 1.0)
+            recent.append(now)
+            self._hits[key] = recent
+            if len(self._hits) > self.MAX_KEYS:
+                for k in [k for k, v in self._hits.items() if not v or now - v[-1] >= longest]:
+                    del self._hits[k]
+        return None
+
+    def undo(self, key: str) -> None:
+        """Removes the most recent hit (used when a counted request is refused afterwards)."""
+        with self._lock:
+            hits = self._hits.get(key)
+            if hits:
+                hits.pop()
+
+
+_ip_limiter = _SlidingWindowLimiter()
+_active_by_ip: dict[str, int] = {}
+_active_lock = threading.Lock()
+
+
+def _too_many(message: str, wait: float) -> HTTPException:
+    minutes = max(1, round(wait / 60))
+    when = f"{minutes} minute{'s' if minutes != 1 else ''}" if minutes < 120 else f"{round(minutes / 60)} hours"
+    return HTTPException(429, f"{message} Please try again in about {when}.",
+                         headers={"Retry-After": str(int(wait))})
 
 
 def _require_api_key() -> None:
@@ -117,6 +232,35 @@ def _retry_delay_seconds(message: str) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _status_code(exc: Exception) -> int | None:
+    """HTTP status of a provider error, if the exception (or its cause) carries one."""
+    for err in (exc, exc.__cause__, exc.__context__):
+        for attr in ("code", "status_code"):
+            value = getattr(err, attr, None)
+            if isinstance(value, int) and 100 <= value <= 599:
+                return value
+    return None
+
+
+_TRANSIENT_CODES = {408, 429, 500, 502, 503, 504}
+_TRANSIENT_NUMBERS = re.compile(r"\b(408|429|500|502|503|504)\b")
+
+
+def _is_transient(exc: Exception, low: str) -> bool:
+    code = _status_code(exc)
+    if code is not None:
+        return code in _TRANSIENT_CODES
+    # No status attribute: fall back to the message, matching numbers as whole words only,
+    # so "1500 tokens" in a 400 error is not mistaken for HTTP 500.
+    words = [m for m in _TRANSIENT_MARKERS if not m.isdigit()]
+    return bool(_TRANSIENT_NUMBERS.search(low)) or any(m in low for m in words)
+
+
+def _is_missing_model(exc: Exception, low: str) -> bool:
+    code = _status_code(exc)
+    return code == 404 or (code is None and "not found" in low and "model" in low)
+
+
 class ResilientGemini(GeminiCompletion):
     """Gemini client for the free tier:
     - 503 "high demand"      -> short retry, then the next model
@@ -138,6 +282,7 @@ class ResilientGemini(GeminiCompletion):
         for model in self._model_chain():
             self.model = model  # sticky: once we fall back we stay there for this run
             for attempt in range(3):
+                _count_llm_request()  # raises RunBudgetExceeded once this run is over its limit
                 try:
                     with _llm_lock:
                         _llm_calls["count"] += 1
@@ -145,7 +290,13 @@ class ResilientGemini(GeminiCompletion):
                 except Exception as exc:  # noqa: BLE001
                     message = str(exc)
                     low = message.lower()
-                    if not any(m in low for m in _TRANSIENT_MARKERS):
+                    if _is_missing_model(exc, low):
+                        # A model name this key cannot use: skip it for a day and try the next one.
+                        _exhausted_until[model] = time.time() + 24 * 3600
+                        logger.warning("Gemini model %s is not available (404); switching model", model)
+                        last_error = exc
+                        break
+                    if not _is_transient(exc, low):
                         raise
                     last_error = exc
                     delay = _retry_delay_seconds(message)
@@ -153,7 +304,7 @@ class ResilientGemini(GeminiCompletion):
                         _exhausted_until[model] = time.time() + min(delay or 3600, 6 * 3600)
                         logger.warning("Gemini %s daily free quota used up; switching model", model)
                         break
-                    if "429" in message and attempt < 2:
+                    if (_status_code(exc) == 429 or "429" in message) and attempt < 2:
                         wait = min((delay or 10) + 1, 60)
                     elif attempt < 1:
                         wait = 3
@@ -162,7 +313,7 @@ class ResilientGemini(GeminiCompletion):
                         break
                     logger.warning("Gemini %s transient error: %s. Retrying in %.0fs", model, message[:100], wait)
                     time.sleep(wait)
-        raise RuntimeError(
+        raise AllModelsBusy(
             "All Gemini models are busy or out of free daily quota. Try again later. "
             f"Last error: {str(last_error)[:300]}"
         )
@@ -212,6 +363,9 @@ def make_agent(role: str, goal: str, backstory: str, tools: list | None = None,
         llm=make_llm(temperature=temperature, light=light),
         allow_delegation=kwargs.pop("allow_delegation", False),
         max_iter=kwargs.pop("max_iter", 6),
+        # CrewAI re-runs a whole task when it fails (default 2 extra times). Our Gemini client already
+        # retries and falls back across models, so one extra attempt is enough.
+        max_retry_limit=kwargs.pop("max_retry_limit", 1),
         memory=False,
         verbose=CREW_VERBOSE,
         **kwargs,
@@ -241,9 +395,19 @@ _read_urls: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("read
 
 
 def _norm_url(url: str) -> str:
-    url = str(url).strip().lower().split("#")[0]
-    url = re.sub(r"^https?://(www\.)?", "", url)
-    return url.rstrip("/")
+    """Comparable form of a URL: no scheme, no 'www.', no fragment, no trailing '/'.
+    Only the host is lower-cased; paths and queries are case-sensitive on most servers."""
+    url = str(url).strip().split("#")[0]
+    url = re.sub(r"^https?://", "", url, flags=re.IGNORECASE)
+    host, sep, rest = url.partition("/")
+    host = host.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return (host + sep + rest).rstrip("/")
+
+
+def _host(url: str) -> str:
+    return _norm_url(url).split("/", 1)[0]
 
 
 def _record(var: contextvars.ContextVar, url: str) -> None:
@@ -262,13 +426,21 @@ def was_read(url: str) -> bool:
     return _norm_url(url) in (_read_urls.get() or set())
 
 
+def was_site_read(url: str) -> bool:
+    """True if any page on this URL's site was scraped successfully during this run
+    (an agent may read /about or /pricing instead of the exact URL it was given)."""
+    host = _host(url)
+    return bool(host) and any(r.split("/", 1)[0] == host for r in (_read_urls.get() or set()))
+
+
 def verified_only(urls_or_sources: list, key: str | None = None) -> list:
-    """Keeps only items whose URL a tool actually returned in this run."""
+    """Keeps only items whose exact URL a tool actually returned in this run.
+    A page is not 'verified' just because another page on the same site was."""
     seen = seen_urls()
     out = []
     for item in urls_or_sources:
         url = _norm_url(item[key] if key else item)
-        if url and any(url == s or url.startswith(s + "/") or s.startswith(url + "/") for s in seen):
+        if url and url in seen:
             out.append(item)
     return out
 
@@ -300,22 +472,44 @@ def duckduckgo_search(query: str) -> str:
     )
 
 
+_READABLE_TYPES = ("text/html", "text/plain", "application/xhtml", "text/xml", "application/xml", "text/markdown")
+
+
 class LimitedScrapeWebsiteTool(ScrapeWebsiteTool):
-    """ScrapeWebsiteTool that never crashes the crew and caps the text length
-    so a single page cannot use up the token quota."""
+    """ScrapeWebsiteTool that never crashes the crew, downloads at most SCRAPE_MAX_BYTES and caps the
+    text length, so a single page cannot exhaust memory or the token quota.
+
+    It uses crewai_tools' safe_get_bounded: the same SSRF protection as ScrapeWebsiteTool (every URL and
+    redirect is checked and private/internal addresses are refused), plus a streamed size limit."""
 
     max_chars: int = SCRAPE_MAX_CHARS
+    max_bytes: int = SCRAPE_MAX_BYTES
+
+    def _fetch_text(self, url: str) -> tuple[str, str]:
+        body, content_type, final_url = safe_get_bounded(
+            url, max_bytes=self.max_bytes, timeout=15, headers=self.headers)
+        ctype = (content_type or "").split(";")[0].strip().lower()
+        if ctype and not ctype.startswith(_READABLE_TYPES):
+            raise ValueError(f"unsupported content type '{ctype}'")
+        parsed = BeautifulSoup(body, "html.parser")
+        text = "The following text is scraped website content:\n\n" + parsed.get_text(" ")
+        text = re.sub("[ \t]+", " ", text)
+        return re.sub("\\s+\n\\s+", "\n", text), final_url
 
     def _run(self, **kwargs: Any) -> Any:
-        try:
-            text = super()._run(**kwargs)
-        except Exception as exc:  # noqa: BLE001
-            url = kwargs.get("website_url", self.website_url)
-            return (f"Could not read {url}: {type(exc).__name__}: {str(exc)[:150]}. "
-                    "Do NOT guess the page content from memory; report that the page could not be read.")
         url = kwargs.get("website_url", self.website_url)
-        _record(_seen_urls, url)
-        _record(_read_urls, url)
+        if not url:
+            return "No website_url was given."
+        try:
+            text, final_url = self._fetch_text(str(url))
+        except Exception as exc:  # noqa: BLE001
+            logger.info("scrape of %s failed: %s: %s", url, type(exc).__name__, str(exc)[:200])
+            reason = "the page is too large" if "exceed" in str(exc).lower() else "it could not be fetched"
+            return (f"Could not read {url} ({reason}). "
+                    "Do NOT guess the page content from memory; report that the page could not be read.")
+        for u in {str(url), final_url}:
+            _record(_seen_urls, u)
+            _record(_read_urls, u)
         if len(text) > self.max_chars:
             text = text[: self.max_chars] + "\n...[content truncated]"
         return text
@@ -337,8 +531,14 @@ def save_file(run_dir: Path, filename: str, content: str) -> str:
 
 
 def read_text_file(path: Path) -> str:
-    """Read a .txt/.md/.csv file with crewai_tools' FileReadTool."""
-    return FileReadTool(base_dir=str(OUTPUT_DIR)).run(file_path=str(path))
+    """Read a .txt/.md/.csv file with crewai_tools' FileReadTool (confined to the file's own folder)."""
+    return FileReadTool(base_dir=str(path.parent)).run(file_path=str(path))
+
+
+def run_file_reader(path: Path) -> FileReadTool:
+    """FileReadTool for an agent. base_dir is the run's own folder, so text inside an uploaded file
+    cannot make the agent read other users' files elsewhere under OUTPUT_DIR."""
+    return FileReadTool(file_path=str(path), base_dir=str(path.parent))
 
 
 def pdf_to_text(data: bytes) -> str:
@@ -369,8 +569,9 @@ def read_upload(upload: UploadFile, allowed: tuple[str, ...]) -> tuple[str, byte
     ext = Path(name).suffix.lower()
     if ext not in allowed:
         raise HTTPException(422, f"File '{name}' has type '{ext or 'none'}'. Allowed: {', '.join(allowed)}")
-    data = upload.file.read()
-    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    data = upload.file.read(limit + 1)  # never load more than the limit into memory
+    if len(data) > limit:
         raise HTTPException(413, f"File '{name}' is larger than {MAX_UPLOAD_MB} MB")
     if not data:
         raise HTTPException(422, f"File '{name}' is empty")
@@ -390,10 +591,24 @@ def word_count(text: str) -> int:
     return len(re.findall(r"\b\w[\w'-]*\b", text))
 
 
+_WRAPPED = re.compile(
+    r"^(?P<intro>[^\n]{0,200}\n)??\s*```(?:markdown|md|text|txt)?[ \t]*\n(?P<body>.*)\n```[ \t]*(?P<outro>\n[^\n]{0,300})?$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def strip_fences(text: str) -> str:
+    """Removes a code fence that wraps the whole answer, also when the model adds one short line
+    before it ("Here is the post:") or after it ("Let me know if you want changes.").
+    Code blocks inside a document (```python ...) are left alone."""
     text = text.strip()
-    match = re.match(r"^```(?:markdown|md)?\s*\n(.*)\n```$", text, re.DOTALL)
-    return match.group(1).strip() if match else text
+    match = _WRAPPED.match(text)
+    if not match:
+        return text
+    intro = (match.group("intro") or "").strip()
+    if intro and not intro.endswith(":"):  # only a chatty "Here is the post:" line counts as an intro
+        return text
+    return match.group("body").strip()
 
 
 # =============================================================================
@@ -424,27 +639,125 @@ def _release_memory() -> None:
         pass  # not glibc (macOS/Windows): nothing to do
 
 
-def run_agent(agent: str, project: str, fn) -> dict[str, Any]:
-    """Runs a project with quota protection and turns failures into clean HTTP errors."""
-    _require_api_key()
-    if not _run_slots.acquire(timeout=300):
-        raise HTTPException(503, "Server is busy with other agent runs. Try again in a minute.")
-    started, calls_before = time.time(), _llm_calls["count"]
-    tokens = (_seen_urls.set(set()), _read_urls.set(set()))
+_last_cleanup = {"at": 0.0}
+
+
+def _cleanup_old_runs() -> None:
+    """Deletes run folders (uploaded resumes, transcripts, CSVs, outputs) older than OUTPUT_RETENTION_HOURS.
+    Runs at most every 10 minutes. flows.db (paused /agent10 reviews) is kept."""
+    if OUTPUT_RETENTION_HOURS <= 0 or time.time() - _last_cleanup["at"] < 600:
+        return
+    _last_cleanup["at"] = time.time()
+    cutoff = time.time() - OUTPUT_RETENTION_HOURS * 3600
+    for agent_dir in OUTPUT_DIR.glob("agent*"):
+        if not agent_dir.is_dir():
+            continue
+        for run in agent_dir.iterdir():
+            try:
+                if run.is_dir() and run.stat().st_mtime < cutoff:
+                    shutil.rmtree(run, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def _find_error(exc: BaseException, cls: type) -> Optional[BaseException]:
+    """Finds an exception of type `cls` in exc or its cause/context chain (CrewAI may wrap errors)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, cls):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _acquire_run_slot() -> None:
+    """Takes a run slot. Waits briefly in a short queue; when that is full, refuses at once instead of
+    tying up a server thread (that used to freeze /health and the website under load)."""
+    if _run_slots.acquire(blocking=False):
+        return
+    with _queue_lock:
+        if _queued["count"] >= MAX_QUEUED_RUNS:
+            raise HTTPException(503, "The server is busy with other runs. Please try again in a minute.",
+                                headers={"Retry-After": "60"})
+        _queued["count"] += 1
     try:
-        out = fn()
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("%s failed", agent)
-        raise HTTPException(status_code=502, detail=f"{project} failed: {type(exc).__name__}: {str(exc)[:500]}")
+        if not _run_slots.acquire(timeout=QUEUE_WAIT_SECONDS):
+            raise HTTPException(503, "The server is busy with other runs. Please try again in a minute.",
+                                headers={"Retry-After": "60"})
     finally:
-        _seen_urls.reset(tokens[0])
-        _read_urls.reset(tokens[1])
-        _run_slots.release()
-        _release_memory()
-        logger.info("%s finished in %.0fs using ~%s LLM calls", agent, time.time() - started,
-                    _llm_calls["count"] - calls_before)
+        with _queue_lock:
+            _queued["count"] -= 1
+
+
+def run_agent(agent: str, project: str, fn, request: Optional[Request] = None,
+              count_run: bool = True) -> dict[str, Any]:
+    """Runs a project with abuse and quota protection, and turns failures into clean HTTP errors.
+
+    Order: per-IP active run -> per-IP hourly/daily limit -> a run slot (short queue) -> the run,
+    with a cap on Gemini requests for this run. A refused request does not use up any limit."""
+    _require_api_key()
+    _cleanup_old_runs()
+    ip = client_ip(request)
+    rules = [(RUNS_PER_HOUR_PER_IP, 3600), (RUNS_PER_DAY_PER_IP, 86400)]
+
+    with _active_lock:
+        if MAX_ACTIVE_RUNS_PER_IP > 0 and _active_by_ip.get(ip, 0) >= MAX_ACTIVE_RUNS_PER_IP:
+            raise HTTPException(429, "You already have a run in progress. Wait for it to finish, then try again.",
+                                headers={"Retry-After": "30"})
+        _active_by_ip[ip] = _active_by_ip.get(ip, 0) + 1
+    slot_taken = False
+    try:
+        if count_run:
+            wait = _ip_limiter.hit(f"run:{ip}", rules)
+            if wait is not None:
+                raise _too_many("You have reached the limit of runs for now.", wait)
+        try:
+            _acquire_run_slot()
+        except HTTPException:
+            if count_run:
+                _ip_limiter.undo(f"run:{ip}")  # a run that never started does not count
+            raise
+        slot_taken = True
+        started, calls_before = time.time(), _llm_calls["count"]
+        budget = {"calls": 0}
+        tokens = (_seen_urls.set(set()), _read_urls.set(set()), _run_budget.set(budget))
+        try:
+            out = fn()
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            ref = uuid.uuid4().hex[:8]
+            logger.exception("%s failed (ref %s)", agent, ref)
+            user_error = _find_error(exc, UserInputError)
+            if user_error is not None:
+                raise HTTPException(422, str(user_error)) from None
+            if _find_error(exc, RunBudgetExceeded) is not None:
+                raise HTTPException(502, f"{project} needed more AI requests than one run may use "
+                                         f"({MAX_LLM_CALLS_PER_RUN}). Try a shorter or simpler input. "
+                                         f"(ref {ref})") from None
+            if _find_error(exc, AllModelsBusy) is not None:
+                raise HTTPException(503, "The AI service is busy or today's free quota is used up. "
+                                         f"Please try again later. (ref {ref})",
+                                    headers={"Retry-After": "300"}) from None
+            raise HTTPException(502, f"{project} could not finish this request. Please try again. "
+                                     f"(ref {ref})") from None
+        finally:
+            _seen_urls.reset(tokens[0])
+            _read_urls.reset(tokens[1])
+            _run_budget.reset(tokens[2])
+            _release_memory()
+            logger.info("%s finished in %.0fs using %s Gemini requests (all runs: ~%s)", agent,
+                        time.time() - started, budget["calls"], _llm_calls["count"] - calls_before)
+    finally:
+        if slot_taken:
+            _run_slots.release()
+        with _active_lock:
+            left = _active_by_ip.get(ip, 1) - 1
+            if left > 0:
+                _active_by_ip[ip] = left
+            else:
+                _active_by_ip.pop(ip, None)
     out.setdefault("status", "completed")
     out.update(agent=agent, project=project, duration_seconds=round(time.time() - started, 1))
     return out
@@ -642,7 +955,7 @@ def run_competitor_crew(req: Agent2Request) -> dict[str, Any]:
         "run_id": run_id,
         "steps": ["Manager (manager_llm) delegates", "Site Scraper", "Pricing Analyst", "News Analyst",
                   "Strategist (SWOT)", "FileWriter: report.md"],
-        "result": Agent2Result(competitors=urls, websites_read={u: was_read(u) for u in urls},
+        "result": Agent2Result(competitors=urls, websites_read={u: was_site_read(u) for u in urls},
                                sources_used=sorted(seen_urls()), report=report),
         "files": {"report.md": report},
     }
@@ -689,7 +1002,7 @@ def run_meeting_notes_crew(transcript: str, meeting_title: str) -> dict[str, Any
     run_id, run_dir = new_run_dir("agent3")
     transcript_path = run_dir / "transcript.txt"
     transcript_path.write_text(transcript, encoding="utf-8")
-    reader = FileReadTool(file_path=str(transcript_path), base_dir=str(OUTPUT_DIR))
+    reader = run_file_reader(transcript_path)
 
     common = "Read the meeting transcript with your file read tool first. Use only what is in the transcript."
     summarizer = make_agent("Meeting Summarizer", "Summarize meetings in exactly 5 clear lines",
@@ -904,12 +1217,13 @@ def run_data_report_crew(csv_text: str, report_title: str) -> dict[str, Any]:
     try:
         computed = summarize_sales(str(csv_path))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(422, f"Could not parse the CSV: {exc}") from exc
+        reason = str(exc).replace(str(csv_path), "the file").replace(str(OUTPUT_DIR), "")[:200]
+        raise HTTPException(422, f"Could not parse the CSV: {reason}") from exc  # no server paths in the reply
     if computed["row_count"] == 0:
         raise HTTPException(422, "The CSV has no data rows")
 
     pandas_tool = SalesDataTool(csv_path=str(csv_path))
-    reader = FileReadTool(file_path=str(csv_path), base_dir=str(OUTPUT_DIR))
+    reader = run_file_reader(csv_path)
 
     analyst = make_agent("Data Analyst", "Produce accurate sales statistics from the CSV",
                          "You are a careful analyst. You get every number from the Sales Data Analyzer tool "
@@ -1156,7 +1470,7 @@ class ResumeScreeningFlow(Flow[ResumeState]):
             else:
                 self.state.resume_text = read_text_file(path)  # FileReadTool
         if len(self.state.resume_text.strip()) < 50:
-            raise ValueError(f"Could not extract enough text from '{self.state.file_name}' (scanned PDF?)")
+            raise UserInputError(f"Could not extract enough text from '{self.state.file_name}' (scanned PDF?)")
 
     @listen(load_resumes)
     def score_resume(self):
@@ -1261,7 +1575,11 @@ def run_resume_flow(job_description: str, threshold: int, resumes: list[tuple[st
             flow.kickoff(inputs={"job_description": job_description, "file_name": name, "file_path": str(path),
                                  "threshold": threshold, "results_csv": str(results_csv)})
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{name}: {exc}")
+            if _find_error(exc, (RunBudgetExceeded, AllModelsBusy)) is not None:
+                raise  # no point trying the next resumes
+            user_error = _find_error(exc, UserInputError)
+            logger.warning("resume %s failed: %s: %s", name, type(exc).__name__, str(exc)[:200])
+            errors.append(f"{name}: {user_error if user_error is not None else 'could not be processed'}")
             continue
         s = flow.state
         candidates.append(ScreenedCandidate(
@@ -1454,7 +1772,7 @@ def run_bug_triage_flow(req: Agent7Request) -> dict[str, Any]:
     return {
         "run_id": run_id, "steps": s.steps,
         "result": Agent7Result(issue_type=s.issue_type, classification_reason=s.classification_reason,
-                               docs_read=was_read(s.docs_url) if (s.docs_url and s.issue_type == "question") else None,
+                               docs_read=was_site_read(s.docs_url) if (s.docs_url and s.issue_type == "question") else None,
                                labels=s.labels, comment=s.comment, analysis=s.analysis),
     }
 
@@ -1517,10 +1835,11 @@ class ContentRepurposingFlow(Flow[RepurposeState]):
         if self.state.source_url and not self.state.article_text:
             text = scrape_url(self.state.source_url, max_chars=20000)  # ScrapeWebsiteTool
             if text.startswith("Could not read"):
-                raise ValueError(text)
+                raise UserInputError(f"Could not read the article at {self.state.source_url}. "
+                                     "Paste the text or upload a file instead.")
             self.state.article_text = text
         if word_count(self.state.article_text) < 80:
-            raise ValueError("The article is too short (need at least ~80 words).")
+            raise UserInputError("The article is too short (need at least ~80 words).")
 
     @listen(load_article)
     def extract_points(self):
@@ -1663,11 +1982,13 @@ class LeadState(BaseModel):
     concerns: list[str] = []
     action: str = ""
     outreach_email: dict[str, Any] = {}
+    leads_csv: str = ""
+    nurture_csv: str = ""
     steps: list[str] = []
 
 
-LEADS_CSV = OUTPUT_DIR / "agent9" / "leads.csv"
-NURTURE_CSV = OUTPUT_DIR / "agent9" / "nurture_list.csv"
+# Privacy: each run writes ONLY its own lead to its own run folder. There is no shared lead list
+# on the server, so one visitor can never see another visitor's leads (names, emails, companies).
 
 
 class LeadQualificationFlow(Flow[LeadState]):
@@ -1688,7 +2009,7 @@ class LeadQualificationFlow(Flow[LeadState]):
                     agent=agent, output_pydantic=CompanyProfile)
         Crew(agents=[agent], tasks=[task], verbose=CREW_VERBOSE).kickoff()
         self.state.profile = task_pydantic(task, CompanyProfile).model_dump()
-        if not was_read(self.state.company_website):
+        if not was_site_read(self.state.company_website):
             self.state.profile["buying_signals"] = self.state.profile.get("buying_signals", []) + [
                 "NOTE: the website could not be read, so this profile is based only on the lead's details"]
 
@@ -1728,7 +2049,7 @@ class LeadQualificationFlow(Flow[LeadState]):
     @listen("warm")
     def add_to_nurture(self):
         self.state.steps.append("add_to_nurture (weekly tips list)")
-        append_csv(NURTURE_CSV, {"added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        append_csv(Path(self.state.nurture_csv), {"added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                  "name": self.state.name, "email": self.state.email,
                                  "company": self.state.profile.get("company_name", ""), "list": "weekly tips"})
         self.state.action = "added to weekly tips nurture list"
@@ -1741,7 +2062,7 @@ class LeadQualificationFlow(Flow[LeadState]):
     @listen(or_(run_outreach_crew, add_to_nurture, archive_lead))
     def log_lead(self):
         self.state.steps.append("log_lead -> leads.csv")
-        append_csv(LEADS_CSV, {
+        append_csv(Path(self.state.leads_csv), {
             "logged_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "name": self.state.name, "email": self.state.email,
             "company": self.state.profile.get("company_name", ""), "website": self.state.company_website,
@@ -1775,18 +2096,21 @@ class Agent9Result(BaseModel):
 
 
 def run_lead_flow(req: Agent9Request) -> dict[str, Any]:
-    run_id, _ = new_run_dir("agent9")
+    run_id, run_dir = new_run_dir("agent9")
+    leads_csv, nurture_csv = run_dir / "leads.csv", run_dir / "nurture_list.csv"
     flow = LeadQualificationFlow()
-    flow.kickoff(inputs={**req.model_dump(), "company_website": str(req.company_website)})
+    flow.kickoff(inputs={**req.model_dump(), "company_website": str(req.company_website),
+                         "leads_csv": str(leads_csv), "nurture_csv": str(nurture_csv)})
     s = flow.state
     return {
         "run_id": run_id, "steps": s.steps,
-        "result": Agent9Result(lead=s.name, website_read=was_read(s.company_website),
+        "result": Agent9Result(lead=s.name, website_read=was_site_read(s.company_website),
                                company_profile=CompanyProfile(**s.profile), score=s.score, tier=s.tier,
                                score_reasoning=s.score_reasoning, fit_signals=s.fit_signals, concerns=s.concerns,
                                action=s.action,
                                outreach_email=OutreachEmail(**s.outreach_email) if s.outreach_email else None),
-        "files": {"leads.csv": LEADS_CSV.read_text(encoding="utf-8") if LEADS_CSV.exists() else ""},
+        "files": {name: path.read_text(encoding="utf-8")
+                  for name, path in (("leads.csv", leads_csv), ("nurture_list.csv", nurture_csv)) if path.exists()},
     }
 
 
@@ -1800,6 +2124,20 @@ def run_lead_flow(req: Agent9Request) -> dict[str, Any]:
 # =============================================================================
 
 FLOW_DB = SQLiteFlowPersistence(str(OUTPUT_DIR / "flows.db"))
+
+
+def _parse_feedback(raw: Optional[str]) -> dict[str, str]:
+    """The API always sends JSON ({"decision": ..., "notes": ...}). Anything else is treated as revision
+    notes, so a stray non-JSON value can never crash a paused review."""
+    if not raw:
+        return {"decision": "approved", "notes": ""}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"decision": "revise", "notes": str(raw)}
+    if not isinstance(data, dict) or data.get("decision") not in ("approved", "revise"):
+        return {"decision": "revise", "notes": str(raw)}
+    return {"decision": data["decision"], "notes": str(data.get("notes", ""))}
 
 
 class APIFeedbackProvider(HumanFeedbackProvider):
@@ -1896,7 +2234,7 @@ class ApprovalReportFlow(Flow[ApprovalState]):
 
     @router(review_draft)
     def check_decision(self, result):
-        decision = json.loads(result.feedback or '{"decision": "approved"}')
+        decision = _parse_feedback(result.feedback)
         self.state.feedback_history.append(f"{decision['decision']}: {decision.get('notes', '')}".strip(": "))
         label = "approved" if decision["decision"] == "approved" else "revise"
         self.state.steps.append(f"check_decision -> '{label}'")
@@ -1915,7 +2253,7 @@ class ApprovalReportFlow(Flow[ApprovalState]):
     def run_revision_crew(self):
         self.state.revision_count += 1
         self.state.steps.append(f"Revision Crew (revision {self.state.revision_count})")
-        notes = json.loads(self.last_human_feedback.feedback).get("notes", "")
+        notes = _parse_feedback(self.last_human_feedback.feedback if self.last_human_feedback else None)["notes"]
         editor = make_agent("Revision Editor", "Revise reports precisely according to reviewer feedback",
                             "You apply every reviewer note faithfully while keeping facts tied to the research.",
                             temperature=0.4)
@@ -2009,12 +2347,16 @@ app = FastAPI(
     description="Ten CrewAI projects (Crews and Flows) on the Gemini free tier. Each route is one project.",
     version="1.0.0",
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",")],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The website is served by this same app (same origin), so no cross-origin access is needed.
+# Set CORS_ORIGINS only if you host the frontend on another domain (comma-separated list).
+_cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
 
 PROJECTS = {
     "agent1": "Blog Post Crew",
@@ -2036,37 +2378,41 @@ FRONTEND_DIST = (Path(__file__).parent / "frontend" / "dist").resolve()
 
 
 @app.get("/api", tags=["info"])
-def api_index():
+async def api_index():
     return {"name": "CREWAI", "docs": "/docs", "agents": {f"/{k}": v for k, v in PROJECTS.items()}}
 
 
 @app.get("/", tags=["info"], include_in_schema=False)
-def index():
+async def index():
     if (FRONTEND_DIST / "index.html").is_file():
         return FileResponse(FRONTEND_DIST / "index.html")
-    return api_index()
+    return await api_index()
 
 
 @app.get("/health", tags=["info"])
-def health():
+async def health(request: Request):
     return {"status": "ok", "gemini_key_set": bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")),
-            "model": GEMINI_MODEL, "light_model": GEMINI_LIGHT_MODEL, "fallbacks": GEMINI_FALLBACK_MODELS}
+            "model": GEMINI_MODEL, "light_model": GEMINI_LIGHT_MODEL, "fallbacks": GEMINI_FALLBACK_MODELS,
+            "runs_waiting": _queued["count"],
+            # Check this from two different networks after deploying: the values should differ.
+            "your_ip_as_seen_by_rate_limiter": client_ip(request)}
 
 
 @app.post("/agent1", response_model=AgentResponse[Agent1Result], tags=["Crews"], summary="01 Blog Post Crew")
-def agent1(req: Agent1Request):
+def agent1(req: Agent1Request, request: Request):
     """Researcher (DuckDuckGo) -> Writer (600-word draft) -> Editor -> blog_post.md"""
-    return run_agent("agent1", PROJECTS["agent1"], lambda: run_blog_post_crew(req))
+    return run_agent("agent1", PROJECTS["agent1"], lambda: run_blog_post_crew(req), request=request)
 
 
 @app.post("/agent2", response_model=AgentResponse[Agent2Result], tags=["Crews"], summary="02 Competitor Analysis Crew")
-def agent2(req: Agent2Request):
+def agent2(req: Agent2Request, request: Request):
     """Hierarchical: a manager_llm delegates to Site Scraper, Pricing Analyst, News Analyst and Strategist -> report.md"""
-    return run_agent("agent2", PROJECTS["agent2"], lambda: run_competitor_crew(req))
+    return run_agent("agent2", PROJECTS["agent2"], lambda: run_competitor_crew(req), request=request)
 
 
 @app.post("/agent3", response_model=AgentResponse[Agent3Result], tags=["Crews"], summary="03 Meeting Notes Crew")
 def agent3(
+    request: Request,
     transcript_text: str = Form("", description="Paste the transcript here, or upload a file below"),
     transcript_file: Optional[UploadFile] = File(None, description=".txt, .md or .vtt"),
     meeting_title: str = Form("Meeting Notes", max_length=150),
@@ -2078,11 +2424,12 @@ def agent3(
         text = decode_text(data, name).strip()
     if word_count(text) < 30:
         raise HTTPException(422, "Provide a meeting transcript (at least 30 words) as text or a file")
-    return run_agent("agent3", PROJECTS["agent3"], lambda: run_meeting_notes_crew(text, meeting_title))
+    return run_agent("agent3", PROJECTS["agent3"], lambda: run_meeting_notes_crew(text, meeting_title), request=request)
 
 
 @app.post("/agent4", response_model=AgentResponse[Agent4Result], tags=["Crews"], summary="04 Data Report Crew")
 def agent4(
+    request: Request,
     csv_text: str = Form("", description="Paste CSV content here, or upload a file below"),
     csv_file: Optional[UploadFile] = File(None, description="sales.csv"),
     report_title: str = Form("Weekly Sales Report", max_length=150),
@@ -2094,27 +2441,30 @@ def agent4(
         text = decode_text(data, name).strip()
     if text.count("\n") < 1:
         raise HTTPException(422, "Provide a CSV with a header row and at least one data row")
-    return run_agent("agent4", PROJECTS["agent4"], lambda: run_data_report_crew(text, report_title))
+    return run_agent("agent4", PROJECTS["agent4"], lambda: run_data_report_crew(text, report_title), request=request)
 
 
 @app.post("/agent5", response_model=AgentResponse[Agent5Result], tags=["Flows"], summary="05 Customer Support Flow")
-def agent5(req: Agent5Request):
+def agent5(req: Agent5Request, request: Request):
     """receive_ticket -> categorize_ticket -> route_by_category -> handler -> resolve_ticket"""
-    return run_agent("agent5", PROJECTS["agent5"], lambda: run_support_flow(req))
+    return run_agent("agent5", PROJECTS["agent5"], lambda: run_support_flow(req), request=request)
 
 
 @app.post("/agent6", response_model=AgentResponse[Agent6Result], tags=["Flows"], summary="06 Resume Screening Flow")
 def agent6(
+    request: Request,
     job_description: str = Form(..., min_length=30, max_length=8000),
     resumes: list[UploadFile] = File(default=[], description="Up to 10 resumes (.pdf, .txt, .md)"),
     resume_text: str = Form("", description="Or paste one resume as text"),
     threshold: int = Form(7, ge=1, le=10, description="Shortlist if score >= threshold"),
 ):
     """load_resumes -> score_resume -> check_score -> Summary Crew | draft_rejection -> save_results (results.csv)"""
+    uploads = [up for up in resumes or [] if up is not None and up.filename]
+    if len(uploads) + (1 if resume_text.strip() else 0) > 10:
+        raise HTTPException(422, "Maximum 10 resumes per request")  # checked before reading any file
     items: list[tuple[str, bytes]] = []
-    for up in resumes or []:
-        if up is not None and up.filename:
-            items.append(read_upload(up, (".pdf", ".txt", ".md")))
+    for up in uploads:
+        items.append(read_upload(up, (".pdf", ".txt", ".md")))
     if resume_text.strip():
         items.append(("pasted_resume.txt", resume_text.strip().encode("utf-8")))
     if not items:
@@ -2124,17 +2474,18 @@ def agent6(
     names = [n for n, _ in items]
     if len(set(names)) != len(names):
         raise HTTPException(422, "Resume file names must be unique")
-    return run_agent("agent6", PROJECTS["agent6"], lambda: run_resume_flow(job_description.strip(), threshold, items))
+    return run_agent("agent6", PROJECTS["agent6"], lambda: run_resume_flow(job_description.strip(), threshold, items), request=request)
 
 
 @app.post("/agent7", response_model=AgentResponse[Agent7Result], tags=["Flows"], summary="07 Bug Triage Flow")
-def agent7(req: Agent7Request):
+def agent7(req: Agent7Request, request: Request):
     """read_issue -> classify_issue -> route_type -> Bug | Feature | Answer Crew -> post_reply (label + comment)"""
-    return run_agent("agent7", PROJECTS["agent7"], lambda: run_bug_triage_flow(req))
+    return run_agent("agent7", PROJECTS["agent7"], lambda: run_bug_triage_flow(req), request=request)
 
 
 @app.post("/agent8", response_model=AgentResponse[Agent8Result], tags=["Flows"], summary="08 Content Repurposing Flow")
 def agent8(
+    request: Request,
     article_url: str = Form("", description="URL of the article"),
     article_text: str = Form("", description="Or paste the article"),
     article_file: Optional[UploadFile] = File(None, description="Or upload .txt / .md"),
@@ -2152,32 +2503,38 @@ def agent8(
             raise HTTPException(422, "article_url is not a valid http(s) URL")
     if not url and not text:
         raise HTTPException(422, "Provide article_url, article_text or article_file")
-    return run_agent("agent8", PROJECTS["agent8"], lambda: run_repurpose_flow("" if text else url, text))
+    return run_agent("agent8", PROJECTS["agent8"], lambda: run_repurpose_flow("" if text else url, text), request=request)
 
 
 @app.post("/agent9", response_model=AgentResponse[Agent9Result], tags=["Flows"], summary="09 Lead Qualification Flow")
-def agent9(req: Agent9Request):
+def agent9(req: Agent9Request, request: Request):
     """capture_lead -> Enrich Crew -> score_lead -> Outreach Crew | add_to_nurture | archive_lead -> log_lead (leads.csv)"""
-    return run_agent("agent9", PROJECTS["agent9"], lambda: run_lead_flow(req))
+    return run_agent("agent9", PROJECTS["agent9"], lambda: run_lead_flow(req), request=request)
 
 
 @app.post("/agent10", response_model=AgentResponse[Agent10Result], tags=["Flows"], summary="10 Approval Report Flow")
-def agent10(req: Agent10Request):
+def agent10(req: Agent10Request, request: Request):
     """Call 1 {topic, audience} -> draft + flow_id (pending_review).
     Call 2 {flow_id, decision: approved | revise, notes} -> published report, or a revised draft to review again."""
-    return run_agent("agent10", PROJECTS["agent10"], lambda: run_approval_flow(req))
+    return run_agent("agent10", PROJECTS["agent10"], lambda: run_approval_flow(req), request=request, count_run=not (req.flow_id and req.decision == "approved"))
 
 
 if FRONTEND_DIST.is_dir():
     if (FRONTEND_DIST / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
 
+    _API_PREFIXES = {*PROJECTS, "api", "health", "docs", "redoc", "openapi.json", "assets"}
+
     @app.get("/{full_path:path}", include_in_schema=False)
-    def website(full_path: str):
-        """Static files from the build, otherwise index.html (client-side routes like /projects/...)."""
+    async def website(full_path: str):
+        """Static files from the build, otherwise index.html (client-side routes like /projects/...).
+        API paths and missing files (anything with a file extension) get a real 404."""
         target = (FRONTEND_DIST / full_path).resolve()
         if full_path and target.is_file() and FRONTEND_DIST in target.parents:
             return FileResponse(target)
+        first = full_path.split("/", 1)[0]
+        if first in _API_PREFIXES or Path(full_path).suffix:
+            raise HTTPException(404, "Not found")
         return FileResponse(FRONTEND_DIST / "index.html")
 
 
